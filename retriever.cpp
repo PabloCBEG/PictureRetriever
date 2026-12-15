@@ -1,196 +1,270 @@
-#include <string.h>
-#include <string>
-#include <stdint.h>
-#include <iostream>
-#include <direct.h>
-#include <unistd.h>
-#include <exception>
-#include <vector>
-#include <algorithm>
+// PictureRetriever
+// Copies every image and video found in a directory tree into a single
+// folder ("todas_las_imagenes") created inside the chosen destination.
+//
+// Files that share a name and a size are treated as duplicates and copied
+// once. Files that share a name but differ in size are all kept: the first
+// one keeps its name and the rest get a "_repeated_name_<n>" suffix.
+//
+// Build: g++ -std=c++17 -O2 retriever.cpp -o retriever.exe
+
+#include <cstdint>
 #include <filesystem>
-#include <sys/stat.h>
-#include <sstream>
+#include <iostream>
+#include <string>
+#include <system_error>
+#include <unordered_map>
+#include <unordered_set>
+#include <vector>
 
 namespace fs = std::filesystem;
 
-using std::cout; using std::cin;
-using std::endl; using std::string;
-using std::cerr;
-using std::for_each;
-using fs::create_directory;
-using fs::current_path;
-using fs::directory_iterator;
-using fs::recursive_directory_iterator;
-using fs::copy_options;
-using std::basic_string;
+namespace {
 
-//This is the source for Picture Retriever algorithm
-//It'll work it all out.
+const char* const kOutputFolderName = "todas_las_imagenes";
 
-//Functions
-  //create a new folder for the pictures
-void createfolder(fs::path& , fs::path& , fs::path& , fs::path& );
-  //iterates current dir; generates a path list
-void iteratefolder(std::vector<fs::path>& , fs::path& );
-  //looks for the images and COPIES them to the desired folder (new folder created)
-void seekforimages(fs::path& , fs::path& , std::vector<fs::path>& , std::vector<fs::path>& );
-  //filters list: removes repeated files comparing size and date of modification. Works for images and video files.
-void filterlist(std::vector<fs::path>& , std::vector<fs::path>& );
+// Native string type of a path: std::wstring on Windows, std::string elsewhere.
+// Working on it directly avoids lossy (and possibly throwing) conversions of
+// non-ASCII file names on Windows.
+using NativeString = fs::path::string_type;
 
-int main()
+// ASCII-only lower-casing, enough for extensions and for the case-insensitive
+// name collisions of Windows file systems.
+NativeString toLower(NativeString s)
 {
-    //variable declaration
-    std::vector<fs::path> lista_archivos; //vector variable used to store filepaths of all files in directory
-    fs::path targetdirectory; fs::path destinydirectory;  //added in order to being able to operate in 
-                                                          //the desired (and indicated) directory
-    fs::path aux; fs::path aux2;                      //axiliary variables for working w directory
-                                                      //routes without losing the original value
-    std::vector<fs::path> lista_archivos_aux;
-    
-    //program flowline
-    createfolder(targetdirectory, destinydirectory, aux, aux2);
-
-    cout << "Hold on while we work this out for you. You can keep working on something else..." << endl;
-
-    iteratefolder(lista_archivos, aux);
-
-    seekforimages(destinydirectory, aux2, lista_archivos, lista_archivos_aux);
-
-    cout << "Done working. Thanks for waiting" << endl;
+  for (auto& c : s)
+    if (c >= 'A' && c <= 'Z')
+      c = static_cast<NativeString::value_type>(c - 'A' + 'a');
+  return s;
 }
 
-void createfolder(fs::path& targetdirectory, fs::path& destinydirectory, fs::path& aux, fs::path& aux2)
+// Lower-case extensions of the image and video files to collect.
+const std::unordered_set<NativeString>& mediaExtensions()
 {
-  //create a new folder for the pictures
-
-  std::string saux;                         //auxiliary string variable to store cin input
-  //Ask for target directory
-  std::cout << "Introduzca la ruta completa del directorio donde quiere realizar la busqueda: ";
-  std::getline(std::cin, saux);
-  targetdirectory = saux;                   //store target directory name in path cwd
-
-  //ask for destiny directory
-  std::cout << "Introduzca la ruta completa del directorio donde quiere almacenar las imagenes: ";
-  std::getline(std::cin, saux);             //just in case route contains blankspaces
-  destinydirectory = saux;
-
-  aux = targetdirectory;                    //auxiliar variable for future operations
-  destinydirectory /= "todas_las_imagenes"; //append new folder name to current directory path
-  aux2 = destinydirectory;                  //save this path too, for the future (for cwd'll be later manipulated)
-
-  if(create_directory(destinydirectory) == -1)  //both create directory and check it was succesful //rmdir for removing
-    cerr << "Error al crear el directorio: " << strerror(errno) << endl;
-  else ; //cout << "Directorio generado" << endl; //just for debugging
+  static const std::unordered_set<NativeString> extensions = [] {
+    std::unordered_set<NativeString> set;
+    for (const char* ext : {".jpg", ".jpeg", ".jfif", ".png", ".tiff", ".svg", ".gif",
+                            ".mp4", ".mkv", ".avi", ".mov", ".m4p", ".m4v"})
+      set.insert(fs::path(ext).native());
+    return set;
+  }();
+  return extensions;
 }
 
-void iteratefolder(std::vector<fs::path>& lista_archivos, fs::path& aux)
+bool isMediaFile(const fs::path& file)
 {
-  //iterates current dir; generates a path list
-  //uses targetdirectory (aux must be targetdirectory)
+  return mediaExtensions().count(toLower(file.extension().native())) != 0;
+}
 
-  recursive_directory_iterator it;  //variable of type rec.dir.iterator so it can be used as
-                                    //a "pointer" to the current directory when iterating
-  //searching for .jpg, .jpeg, .tiff, .png, .jfif, images, and videos
-  for (const auto & file : it = recursive_directory_iterator(aux))
+// Reads one line and strips surrounding blanks and the quotes Windows adds
+// when a path is pasted with "Copy as path".
+std::string askPath(const char* prompt)
+{
+  std::cout << prompt;
+  std::string line;
+  std::getline(std::cin, line);
+
+  const auto first = line.find_first_not_of(" \t\r\n");
+  if (first == std::string::npos)
+    return "";
+  line = line.substr(first, line.find_last_not_of(" \t\r\n") - first + 1);
+  if (line.size() >= 2 && line.front() == '"' && line.back() == '"')
+    line = line.substr(1, line.size() - 2);
+  return line;
+}
+
+bool isDirectory(const fs::path& p)
+{
+  std::error_code ec;
+  return fs::is_directory(p, ec);
+}
+
+struct CopyJob
+{
+  fs::path source;
+  fs::path targetName;  // file name inside the output folder
+};
+
+// Asks for the source and destination directories and creates the output
+// folder. Returns false, after printing the reason, if anything is invalid.
+bool createfolder(fs::path& targetdirectory, fs::path& outputdirectory)
+{
+  const std::string target = askPath("Introduzca la ruta completa del directorio donde quiere realizar la busqueda: ");
+  const std::string destination = askPath("Introduzca la ruta completa del directorio donde quiere almacenar las imagenes: ");
+
+  targetdirectory = target;
+  if (target.empty() || !isDirectory(targetdirectory))
   {
-    lista_archivos.push_back(file.path());  //adding new found file to the end of the vector
-
-    if((file.path().extension() == ".jpg") || (file.path().extension() == ".JPG") ||
-      (file.path().extension() == ".png") || (file.path().extension() == ".PNG") ||
-      (file.path().extension() == ".tiff") || (file.path().extension() == ".TIFF") ||
-      (file.path().extension() == ".jfif") || (file.path().extension() == ".JFIF") ||
-      (file.path().extension() == ".jpeg") || (file.path().extension() == ".JPEG") ||
-      (file.path().extension() == ".svg") || (file.path().extension() == ".SVG") ||
-      (file.path().extension() == ".mp4") || //takes a while to copy video files
-      (file.path().extension() == ".MP4") ||
-      (file.path().extension() == ".mkv") || (file.path().extension() == ".MKV") ||
-      (file.path().extension() == ".gif") || (file.path().extension() == ".GIF") ||
-      (file.path().extension() == ".avi") || (file.path().extension() == ".AVI") ||
-      (file.path().extension() == ".mov") || (file.path().extension() == ".MOV") ||
-      (file.path().extension() == ".m4p") || (file.path().extension() == ".M4P") ||
-      (file.path().extension() == ".m4v") || (file.path().extension() == ".M4V"));
-    else 
-    {
-      lista_archivos.pop_back();
-    }
-    
-    if(fs::current_path().filename() == "todas_las_imagenes") //not entering newly created folder, for I'd found duplicates
-      it.disable_recursion_pending();
+    std::cerr << "Error: el directorio de busqueda no existe o no es un directorio: " << target << std::endl;
+    return false;
   }
+
+  const fs::path destinationdirectory = destination;
+  if (destination.empty() || !isDirectory(destinationdirectory))
+  {
+    std::cerr << "Error: el directorio de destino no existe o no es un directorio: " << destination << std::endl;
+    return false;
+  }
+
+  outputdirectory = destinationdirectory / kOutputFolderName;
+  std::error_code ec;
+  fs::create_directory(outputdirectory, ec);  // an already existing folder is fine
+  if (ec || !isDirectory(outputdirectory))
+  {
+    std::cerr << "Error al crear el directorio: " << (ec ? ec.message() : "ya existe un archivo con ese nombre") << std::endl;
+    return false;
+  }
+  if (fs::equivalent(targetdirectory, outputdirectory, ec))
+  {
+    std::cerr << "Error: el directorio de busqueda no puede ser la propia carpeta " << kOutputFolderName << std::endl;
+    return false;
+  }
+  return true;
 }
 
-void filterlist(std::vector<fs::path>& lista_archivos, std::vector<fs::path>& lista_archivos_aux)
+// Walks the target tree and returns every media file found, in discovery
+// order. Folders that cannot be read are skipped instead of aborting the
+// whole run, and the output folder is never entered (it would make a second
+// run copy its own output again).
+std::vector<fs::path> iteratefolder(const fs::path& targetdirectory, const fs::path& outputdirectory)
 {
-  //filters list: removes repeated files comparing size and date of modification. Works for images and video files.
-  //              different filtering criteria should be used for document files
-
-  uint32_t i, j;  //local indices for "for" loops
-  lista_archivos_aux = lista_archivos;  //auxiliary file list used for comparison and renaming
-  for(i = 0; i < lista_archivos.size(); i++)
+  std::vector<fs::path> files;
+  std::error_code ec;
+  fs::recursive_directory_iterator it(targetdirectory, fs::directory_options::skip_permission_denied, ec);
+  if (ec)
   {
-    for(j = 0; j < lista_archivos.size(); j++)
+    std::cerr << "Error: no se puede leer el directorio de busqueda: " << ec.message() << std::endl;
+    return files;
+  }
+
+  const fs::recursive_directory_iterator end;
+  while (it != end)
+  {
+    const fs::directory_entry& entry = *it;
+    std::error_code statusError;
+    if (entry.is_directory(statusError))
     {
-      if(lista_archivos.at(i).filename() == lista_archivos.at(j).filename() && i != j && lista_archivos_aux.at(i).filename() == lista_archivos_aux.at(j).filename()) //fs::path(lista_archivos.at(i)).compare(lista_archivos.at(j)) && i != j
+      if (fs::equivalent(entry.path(), outputdirectory, statusError))
+        it.disable_recursion_pending();
+    }
+    else if (entry.is_regular_file(statusError) && isMediaFile(entry.path()))
+    {
+      files.push_back(entry.path());
+    }
+
+    it.increment(ec);
+    if (ec)
+    {
+      // A folder could not be opened: report it, skip it and carry on.
+      // If moving on fails too, stop the search with what was found so far.
+      std::cerr << "Aviso: " << ec.message() << std::endl;
+      ec.clear();
+      if (it == end)
+        break;
+      it.disable_recursion_pending();
+      it.increment(ec);
+      if (ec)
       {
-        //filtering condition
-          //sizes
-        uint32_t tam1 = fs::file_size(lista_archivos.at(i));
-        uint32_t tam2 = fs::file_size(lista_archivos.at(j));
-          //modification date (to the sec on Windows)
-        fs::file_time_type dat1 = fs::last_write_time(lista_archivos.at(i));
-        fs::file_time_type dat2 = fs::last_write_time(lista_archivos.at(j)); //fs::file_time_type
-        if(tam1 == tam2)// || dat1 == dat2)
-        {
-          lista_archivos.erase(lista_archivos.begin() + j);
-          lista_archivos_aux.erase(lista_archivos_aux.begin() + j);
-        }
-        else
-        {
-          fs::path ex = lista_archivos.at(j).extension();
-          const char* indice_aux = std::to_string(i).c_str();
-          fs::path nuevo = "_repeated_name_";
-          nuevo += indice_aux;  //adding i index to the name guarantees no name is going to repeat:
-                                //i.e., if we had 3 files w same name but different sizes,
-                                //they'd be at different positions within the list, hence have different
-                                //i index in for loop
-          fs::path termin = nuevo += ex;
-          lista_archivos_aux.at(j).replace_extension();
-          lista_archivos_aux.at(j) += termin;
-        }
+        std::cerr << "Aviso: busqueda interrumpida: " << ec.message() << std::endl;
+        break;
       }
     }
   }
+  return files;
 }
 
-void seekforimages(fs::path& destinydirectory, fs::path& aux2, std::vector<fs::path>& lista_archivos, std::vector<fs::path>& lista_archivos_aux)
+// Removes duplicates (same file name and same size) and gives every remaining
+// file a unique name inside the output folder. Runs in linear time.
+// Names are compared without case when checking for collisions, because the
+// Windows file system would otherwise overwrite "IMG.JPG" with "img.jpg".
+std::vector<CopyJob> filterlist(const std::vector<fs::path>& files, std::size_t& duplicates)
 {
-  //looks for the images and COPIES them to the desired folder (new folder created)
-  //uses destinydirectory: aux2 must be destinydirectory
+  // Every original name is reserved, so a generated name never takes the
+  // name of a real file found later.
+  std::unordered_set<NativeString> reserved;
+  reserved.reserve(files.size());
+  for (const fs::path& file : files)
+    reserved.insert(toLower(file.filename().native()));
 
-  uint32_t indice;  //index for looping file list
-  fs::path imagen;  //variable to store filename and append it to destiny directory route
+  std::unordered_map<NativeString, std::unordered_set<std::uintmax_t>> sizesByName;
+  std::unordered_set<NativeString> assigned;  // lower-case names already used
+  std::vector<CopyJob> jobs;
+  jobs.reserve(files.size());
+  duplicates = 0;
 
-  //First of all, we filter the list to erase repeated files
-  filterlist(lista_archivos, lista_archivos_aux);
-
-  for(indice = 0; indice < lista_archivos.size(); indice++)
+  for (const fs::path& file : files)
   {
-    imagen = lista_archivos_aux.at(indice).filename();
+    std::error_code ec;
+    const std::uintmax_t size = fs::file_size(file, ec);
+    const fs::path name = file.filename();
 
-    destinydirectory = aux2;
+    // An unreadable size is never treated as a duplicate: the copy step will
+    // report the real problem.
+    auto& sizes = sizesByName[name.native()];
+    if (!ec && !sizes.insert(size).second)
+    {
+      ++duplicates;
+      continue;
+    }
 
-    // Show all errors concerning filesystem
+    fs::path targetName = name;
+    if (assigned.count(toLower(name.native())) != 0)
+    {
+      const fs::path stem = name.stem();
+      const fs::path extension = name.extension();
+      for (unsigned long n = 1;; ++n)
+      {
+        targetName = stem;
+        targetName += "_repeated_name_" + std::to_string(n);
+        targetName += extension;
+        const NativeString key = toLower(targetName.native());
+        if (reserved.count(key) == 0 && assigned.count(key) == 0)
+          break;
+      }
+    }
+    assigned.insert(toLower(targetName.native()));
+    jobs.push_back({file, std::move(targetName)});
+  }
+  return jobs;
+}
+
+// Copies every job into the output folder. Returns the number of files copied.
+std::size_t seekforimages(const fs::path& outputdirectory, const std::vector<CopyJob>& jobs)
+{
+  std::size_t copied = 0;
+  for (const CopyJob& job : jobs)
+  {
     try
     {
-      fs::copy_file((const fs::path)lista_archivos.at(indice),
-                    destinydirectory /= imagen,
-                    copy_options::overwrite_existing);  //after filtering the list, any image
-                                                        //which, by chance, is repeated (probably
-                                                        //won't happen) shall be overwritten
+      fs::copy_file(job.source, outputdirectory / job.targetName, fs::copy_options::overwrite_existing);
+      ++copied;
     }
-    catch(fs::filesystem_error& e)
+    catch (const fs::filesystem_error& e)
     {
-      std::cout << "Error: " << e.what() << endl;
+      std::cout << "Error: " << e.what() << std::endl;
     }
   }
+  return copied;
+}
+
+}  // namespace
+
+int main()
+{
+  fs::path targetdirectory;
+  fs::path outputdirectory;
+  if (!createfolder(targetdirectory, outputdirectory))
+    return 1;
+
+  std::cout << "Hold on while we work this out for you. You can keep working on something else..." << std::endl;
+
+  const std::vector<fs::path> files = iteratefolder(targetdirectory, outputdirectory);
+  std::size_t duplicates = 0;
+  const std::vector<CopyJob> jobs = filterlist(files, duplicates);
+  const std::size_t copied = seekforimages(outputdirectory, jobs);
+
+  std::cout << copied << " archivos copiados, " << duplicates << " duplicados omitidos, "
+            << (jobs.size() - copied) << " errores." << std::endl;
+  std::cout << "Done working. Thanks for waiting" << std::endl;
+  return copied == jobs.size() ? 0 : 1;
 }
